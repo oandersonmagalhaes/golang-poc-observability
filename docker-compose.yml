@@ -1,0 +1,185 @@
+version: "3.8"
+
+x-clickhouse-defaults: &clickhouse-defaults
+  restart: on-failure
+  image: clickhouse/clickhouse-server:24.1.2-alpine
+  tty: true
+  depends_on:
+    - zookeeper-1
+  logging:
+    options:
+      max-size: 50m
+      max-file: "3"
+
+services:
+  # ─── Infrastructure ───────────────────────────────────────────────────────
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: appuser
+      POSTGRES_PASSWORD: apppass
+      POSTGRES_DB: messages
+    volumes:
+      - ./migrations/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U appuser -d messages"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ─── SigNoz Stack ─────────────────────────────────────────────────────────
+
+  zookeeper-1:
+    image: bitnami/zookeeper:3.8
+    restart: on-failure
+    environment:
+      ALLOW_ANONYMOUS_LOGIN: "yes"
+      ZOO_SERVER_ID: 1
+    volumes:
+      - zookeeper_data:/bitnami/zookeeper
+
+  clickhouse:
+    <<: *clickhouse-defaults
+    container_name: signoz-clickhouse
+    hostname: clickhouse
+    ports:
+      - "9000:9000"
+      - "8123:8123"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+    environment:
+      CLICKHOUSE_DB: signoz_traces
+      CLICKHOUSE_USER: admin
+      CLICKHOUSE_PASSWORD: 27ff0399-0d3a-4bd8-919d-17c2181e6fb9
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "--spider",
+          "-q",
+          "localhost:8123/ping",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 18
+
+  signoz-otel-collector:
+    image: signoz/signoz-otel-collector:0.111.12
+    restart: on-failure
+    command:
+      - "--config=/etc/otel-collector-config.yaml"
+      - "--feature-gates=-pkg.translator.prometheus.NormalizeName"
+    volumes:
+      - ./docker/otel-collector-config.yaml:/etc/otel-collector-config.yaml
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    environment:
+      LOW_CARDINAL_EXCEPTION_GROUPING: "false"
+
+  signoz-query-service:
+    image: signoz/query-service:0.52.0
+    restart: on-failure
+    ports:
+      - "8085:8085"
+      - "8086:8086"
+    volumes:
+      - signoz_data:/var/lib/signoz
+    environment:
+      ClickHouseUrl: tcp://clickhouse:9000
+      STORAGE: clickhouse
+      GODEBUG: "netdns=go"
+      TELEMETRY_ENABLED: "true"
+      DEPLOYMENT_TYPE: docker-standalone-amd
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "--spider",
+          "-q",
+          "localhost:8080/api/v1/health",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 10
+
+  signoz-frontend:
+    image: signoz/frontend:0.52.0
+    restart: on-failure
+    ports:
+      - "3301:3301"
+    depends_on:
+      signoz-query-service:
+        condition: service_healthy
+    environment:
+      FRONTEND_API_ENDPOINT: http://signoz-query-service:8085
+
+  alertmanager:
+    image: signoz/alertmanager:0.23.7
+    restart: on-failure
+    volumes:
+      - alertmanager_data:/data
+    depends_on:
+      signoz-query-service:
+        condition: service_healthy
+    command:
+      - --queryService.url=http://signoz-query-service:8085
+      - --storage.path=/data
+
+  # ─── Application ──────────────────────────────────────────────────────────
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      SERVICE_NAME: messages-api
+      SERVICE_VERSION: "0.1.0"
+      DEPLOYMENT_ENV: local
+      DATABASE_URL: postgres://appuser:apppass@postgres:5432/messages
+      REDIS_ADDR: redis:6379
+      OTLP_ENDPOINT: http://signoz-otel-collector:4318
+      JWT_SECRET: supersecret
+      PORT: "8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      signoz-otel-collector:
+        condition: service_started
+
+volumes:
+  postgres_data:
+  clickhouse_data:
+  zookeeper_data:
+  signoz_data:
+  alertmanager_data:
