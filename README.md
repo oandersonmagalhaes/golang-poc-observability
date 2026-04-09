@@ -152,6 +152,88 @@ OTLP_ENDPOINT=https://otlp.nr-data.net
 
 The data already follows OTEL semantic conventions, which are natively compatible with both providers.
 
+## Demo: cause & effect
+
+Below is a complete walkthrough: cURL commands hitting the API and the corresponding telemetry captured in SigNoz.
+
+### cURLs executed
+
+```bash
+export TOKEN="<your-hs256-jwt>"
+export BASE="http://localhost:8080"
+
+# 1. Create a message
+curl -s -X POST $BASE/messages \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"content":"Hello from Claude - trace demo"}'
+# → 201 Created, returns message with ID
+
+# 2. List messages (cache MISS — hits Postgres)
+curl -s $BASE/messages -H "Authorization: Bearer $TOKEN"
+
+# 3. List messages again (cache HIT — served from Redis)
+curl -s $BASE/messages -H "Authorization: Bearer $TOKEN"
+
+# 4. Get by ID
+curl -s $BASE/messages/<id> -H "Authorization: Bearer $TOKEN"
+
+# 5. Update
+curl -s -X PUT $BASE/messages/<id> \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"content":"Updated message - trace demo"}'
+
+# 6. Delete
+curl -s -X DELETE $BASE/messages/<id> -H "Authorization: Bearer $TOKEN"
+```
+
+### What SigNoz captured
+
+#### Services overview
+
+The `messages-api` service appears in **Services** with P99 latency, error rate and ops/sec:
+
+![SigNoz Home — messages-api](docs/screenshots/0005-signoz-home.png)
+
+#### Traces — list view
+
+All CRUD spans are visible in the **Traces Explorer**, filtered by `serviceName = messages-api`:
+
+![Traces list view](docs/screenshots/0006-signoz-traces-list.png)
+
+#### Trace detail — POST /messages (message.create)
+
+The full span tree for a `POST /messages` request, showing 8 spans across `message.create → sql.connector.connect → sql.conn.query → sql.rows → del (redis cache invalidation)`:
+
+![Trace detail — POST create](docs/screenshots/0009-signoz-trace-detail-post-create.png)
+
+Span attributes include `user.id`, `message.id`, `deployment.environment`, and `service.version`.
+
+#### Trace detail — DELETE /messages/:id
+
+The flamegraph for a `DELETE` request, showing the span tree with SQL and Redis operations:
+
+![Trace detail — DELETE](docs/screenshots/0007-signoz-trace-detail-delete.png)
+
+#### Traces — trace view (root spans with Trace IDs)
+
+![Traces trace view](docs/screenshots/0008-signoz-traces-trace-view.png)
+
+#### Logs — correlated with trace_id
+
+The **Logs Explorer** shows structured logs from the API. Each log record contains a `trace_id` that links directly to the corresponding trace. The expanded log detail shows `body`, `trace_id`, `env`, and `message_id`:
+
+![Logs Explorer](docs/screenshots/0010-signoz-logs-explorer.png)
+
+#### Metrics — summary
+
+The **Metrics Explorer** shows all collected metrics including `http.server.request.duration`, `http.server.request.body.size`, `http.server.response.body.size`, `db.sql.latency`, and `db.client.connections`:
+
+![Metrics Explorer](docs/screenshots/0011-signoz-metrics-explorer.png)
+
+---
+
 ## Working implementations
 
 - [x] OpenTelemetry (Traces + Metrics + Logs)
