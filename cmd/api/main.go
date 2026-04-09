@@ -37,10 +37,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	// 3. Structured logger via OTEL slog bridge
-	logger := slog.New(otelslog.NewHandler(cfg.ServiceName,
+	// 3. Structured logger: OTEL bridge + stderr (multi-handler)
+	otelHandler := otelslog.NewHandler(cfg.ServiceName,
 		otelslog.WithLoggerProvider(global.GetLoggerProvider()),
-	)).With(
+	)
+	stderrHandler := slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})
+	logger := slog.New(newMultiHandler(otelHandler, stderrHandler)).With(
 		slog.String("service", cfg.ServiceName),
 		slog.String("env", cfg.DeploymentEnv),
 		slog.String("version", cfg.ServiceVersion),
@@ -160,4 +162,49 @@ func main() {
 	if err := otelShutdown(shutdownCtx); err != nil {
 		slog.Error("telemetry shutdown error", slog.String("error", err.Error()))
 	}
+}
+
+// multiHandler fans out slog records to multiple handlers.
+type multiHandler struct {
+	handlers []slog.Handler
+}
+
+func newMultiHandler(handlers ...slog.Handler) *multiHandler {
+	return &multiHandler{handlers: handlers}
+}
+
+func (h *multiHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	for _, handler := range h.handlers {
+		if handler.Enabled(ctx, level) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *multiHandler) Handle(ctx context.Context, r slog.Record) error {
+	for _, handler := range h.handlers {
+		if handler.Enabled(ctx, r.Level) {
+			if err := handler.Handle(ctx, r.Clone()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (h *multiHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	handlers := make([]slog.Handler, len(h.handlers))
+	for i, handler := range h.handlers {
+		handlers[i] = handler.WithAttrs(attrs)
+	}
+	return &multiHandler{handlers: handlers}
+}
+
+func (h *multiHandler) WithGroup(name string) slog.Handler {
+	handlers := make([]slog.Handler, len(h.handlers))
+	for i, handler := range h.handlers {
+		handlers[i] = handler.WithGroup(name)
+	}
+	return &multiHandler{handlers: handlers}
 }

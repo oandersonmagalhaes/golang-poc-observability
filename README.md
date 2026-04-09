@@ -1,5 +1,7 @@
 # Golang + OTEL
 
+> **[Leia em Portugues](README_PT-BR.md)**
+
 A reference application in Go that shows production-level observability with **OpenTelemetry** across all three pillars: **Traces**, **Metrics** and **Logs** — fully correlated and ready for Datadog, tested locally with **SigNoz**.
 
 ## Stack

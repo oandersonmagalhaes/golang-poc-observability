@@ -3,9 +3,11 @@ package telemetry
 import (
 	"context"
 	"errors"
+	"net/url"
 	"time"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
@@ -15,28 +17,32 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	"go.opentelemetry.io/otel/sdk/trace"
-	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 
 	"github.com/anderfernandes/golang-observability/internal/config"
 )
 
 func Setup(ctx context.Context, cfg *config.Config) (func(context.Context) error, error) {
-	res, err := resource.Merge(
-		resource.Default(),
-		resource.NewWithAttributes(
-			semconv.SchemaURL,
-			semconv.ServiceName(cfg.ServiceName),
-			semconv.ServiceVersion(cfg.ServiceVersion),
-			semconv.DeploymentEnvironment(cfg.DeploymentEnv),
+	res, err := resource.New(ctx,
+		resource.WithAttributes(
+			attribute.String("service.name", cfg.ServiceName),
+			attribute.String("service.version", cfg.ServiceVersion),
+			attribute.String("deployment.environment", cfg.DeploymentEnv),
 		),
 	)
 	if err != nil {
 		return nil, err
 	}
 
+	// Parse OTLP endpoint to extract host:port (WithEndpoint appends /v1/* paths automatically)
+	parsedURL, err := url.Parse(cfg.OTLPEndpoint)
+	if err != nil {
+		return nil, err
+	}
+	otlpHost := parsedURL.Host
+
 	// --- Traces ---
 	traceExporter, err := otlptracehttp.New(ctx,
-		otlptracehttp.WithEndpointURL(cfg.OTLPEndpoint),
+		otlptracehttp.WithEndpoint(otlpHost),
 		otlptracehttp.WithInsecure(),
 	)
 	if err != nil {
@@ -56,7 +62,7 @@ func Setup(ctx context.Context, cfg *config.Config) (func(context.Context) error
 
 	// --- Metrics ---
 	metricExporter, err := otlpmetrichttp.New(ctx,
-		otlpmetrichttp.WithEndpointURL(cfg.OTLPEndpoint),
+		otlpmetrichttp.WithEndpoint(otlpHost),
 		otlpmetrichttp.WithInsecure(),
 	)
 	if err != nil {
@@ -73,7 +79,7 @@ func Setup(ctx context.Context, cfg *config.Config) (func(context.Context) error
 
 	// --- Logs ---
 	logExporter, err := otlploghttp.New(ctx,
-		otlploghttp.WithEndpointURL(cfg.OTLPEndpoint),
+		otlploghttp.WithEndpoint(otlpHost),
 		otlploghttp.WithInsecure(),
 	)
 	if err != nil {
